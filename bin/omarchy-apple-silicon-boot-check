@@ -93,6 +93,26 @@ mapfile -t images < <(grep -E '^/usr/lib/modules/[^/]+/vmlinuz$' "$workdir/kerne
 kver=${images[0]#/usr/lib/modules/}
 kver=${kver%/vmlinuz}
 
+# Local administrators must authorize each driver version explicitly. Treat the
+# policy as data, never shell code, and reject writable or redirected policy.
+dkms_policy=$(path /etc/omarchy/boot-check-dkms.allow)
+declare -A allowed_dkms=()
+if [[ -e $dkms_policy || -L $dkms_policy ]]; then
+  for policy_path in "$(path /etc)" "$(path /etc/omarchy)" "$dkms_policy"; do
+    [[ ! -L $policy_path ]] || fail "DKMS policy path is a symlink: $policy_path"
+    metadata=$(stat -c '%u:%a' "$policy_path") || fail "cannot inspect DKMS policy: $policy_path"
+    [[ $metadata =~ ^0:([0-7]{3,4})$ ]] && (( (8#${BASH_REMATCH[1]} & 0022) == 0 )) ||
+      fail "DKMS policy must be root-owned and not group/world-writable: $policy_path"
+  done
+  [[ -f $dkms_policy && -r $dkms_policy ]] || fail "cannot read DKMS policy: $dkms_policy"
+  while IFS= read -r entry || [[ -n $entry ]]; do
+    [[ $entry =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $entry =~ ^[A-Za-z0-9_+.-]+/[A-Za-z0-9_+.:~-]+$ ]] ||
+      fail "invalid DKMS policy entry: $entry (expected driver/version)"
+    allowed_dkms["$entry"]=1
+  done <"$dkms_policy"
+fi
+
 # DKMS moves stock modules into original_module before installing replacements.
 # Accept that absence only when the archive still matches pacman's mtree and
 # modinfo selects the bytes from the active DKMS build for this kernel. This
@@ -102,6 +122,10 @@ dkms_replaces_module() {
   local arch family active build version backup origin status built
   [[ $missing =~ ^/usr/lib/modules/[^/]+/kernel/.+\.ko(\.(gz|xz|zst))?$ ]] || return 1
   [[ $missing == /usr/lib/modules/"$kver"/kernel/* ]] || return 1
+  if (( ${#allowed_dkms[@]} == 0 )); then
+    echo "Apple Silicon boot check: DKMS replacements require explicit driver/version entries in $dkms_policy" >&2
+    return 1
+  fi
   omarchy-cmd-present dkms || return 1
   package_id=$(pacman -Q "$kernel") || return 1
   [[ $package_id == "$kernel "* && $package_id != *$'\n'* ]] || return 1
@@ -142,7 +166,13 @@ dkms_replaces_module() {
     # DKMS copies its build output, including compression/signatures, verbatim.
     # The original package and the replacement need not use the same suffix.
     built="$build/module/${selected##*/}"
-    [[ -f $built ]] && cmp -s -- "$built" "$selected" && return 0
+    [[ -f $built ]] && cmp -s -- "$built" "$selected" || continue
+    if [[ ${allowed_dkms["${family##*/}/$version"]:-} != 1 ]]; then
+      echo "Apple Silicon boot check: DKMS ${family##*/}/$version is not permitted by $dkms_policy" >&2
+      continue
+    fi
+    echo "Apple Silicon boot check: policy permits DKMS ${family##*/}/$version to replace $missing with $selected (local build consistency, not package provenance)" >&2
+    return 0
   done
   return 1
 }

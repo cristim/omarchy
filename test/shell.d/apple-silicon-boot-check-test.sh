@@ -634,6 +634,20 @@ pass "after reboot a matching uname promotes the journal and a mismatch fails"
 
 # Real archive hashes, DKMS links and module bytes; only the external package
 # and module metadata queries are stubbed. No host DKMS state is consulted.
+# Only ownership is simulated: policy modes and filesystem types stay real.
+cat >"$stub_bin/stat" <<'STUB'
+#!/bin/bash
+case "${*: -1}" in
+  "$OMARCHY_BOOT_CHECK_ROOT/etc" | "$OMARCHY_BOOT_CHECK_ROOT/etc/omarchy" | "$OMARCHY_BOOT_CHECK_ROOT/etc/omarchy/boot-check-dkms.allow")
+    [[ $1 == -c && $2 == '%u:%a' ]] || exit 1
+    owner=0
+    [[ ! -e $TEST_FILES/policy-wrong-owner ]] || owner=1000
+    printf '%s:%s\n' "$owner" "$(/usr/bin/stat -c '%a' "${*: -1}")"
+    ;;
+  *) exec /usr/bin/stat "$@" ;;
+esac
+STUB
+chmod +x "$stub_bin/stat"
 cat >"$stub_bin/pacman-conf" <<'STUB'
 #!/bin/bash
 [[ $* == DBPath ]] || exit 1
@@ -699,6 +713,10 @@ pass 'only depmod indexes for the installed kernel allow generated metadata chan
 write_dkms() {
   local original_suffix=${1:-} replacement_suffix=${2:-} destination=${3:-updates/dkms}
   system "$kernel"
+  mkdir -p "$root/etc/omarchy"
+  printf 'test-driver/1.0\n' >"$root/etc/omarchy/boot-check-dkms.allow"
+  chmod 0755 "$root/etc" "$root/etc/omarchy"
+  chmod 0644 "$root/etc/omarchy/boot-check-dkms.allow"
   arch=$(uname -m)
   family="$root/var/lib/dkms/test-driver"
   build="$family/1.0/$kver/$arch"
@@ -793,3 +811,33 @@ printf 'warning: m1n1: %s (No such file or directory)\n' "$missing" >"$test_tmp/
 run_check
 expect_fail 'DKMS never exempts bootloader files' 'installed m1n1 files do not match'
 pass 'incomplete, changed, unselected and mismatched DKMS replacements fail closed'
+
+# Policy remains restrictive even when all DKMS consistency checks succeed.
+for policy_case in absent empty wrong-driver wrong-version wildcard shell-code wrong-owner writable-file writable-dir symlink-file symlink-dir; do
+  write_dkms
+  policy="$root/etc/omarchy/boot-check-dkms.allow"
+  case $policy_case in
+    absent) rm "$policy" ;;
+    empty) : >"$policy" ;;
+    wrong-driver) echo another-driver/1.0 >"$policy" ;;
+    wrong-version) echo test-driver/2.0 >"$policy" ;;
+    wildcard) echo 'test-driver/*' >"$policy" ;;
+    shell-code) printf '$(touch %s)\n' "$test_tmp/executed-policy" >"$policy" ;;
+    wrong-owner) touch "$test_tmp/files/policy-wrong-owner" ;;
+    writable-file) chmod 0664 "$policy" ;;
+    writable-dir) chmod 0775 "$root/etc/omarchy" ;;
+    symlink-file) mv "$policy" "$root/policy"; ln -s "$root/policy" "$policy" ;;
+    symlink-dir) mv "$root/etc/omarchy" "$root/policy-dir"; ln -s "$root/policy-dir" "$root/etc/omarchy" ;;
+  esac
+  run_check
+  expect_fail "DKMS policy $policy_case" 'Apple Silicon boot check:'
+  [[ ! -e $test_tmp/executed-policy ]] || fail 'policy contents are never executed'
+  ! grep -Fq 'policy permits DKMS' "$test_tmp/err" || fail 'unapproved replacements are not accepted'
+done
+write_dkms
+printf '# Approved drivers\n\nother-driver/3.0\ntest-driver/1.0\n' >"$root/etc/omarchy/boot-check-dkms.allow"
+run_check
+expect_pass 'explicit exact driver/version approval'
+grep -Fq "policy permits DKMS test-driver/1.0 to replace $missing with $replacement" "$test_tmp/err" ||
+  fail 'every permitted replacement is reported even when stdout is discarded'
+pass 'DKMS replacement policy defaults to deny, pins versions, rejects unsafe files and reports exceptions'
